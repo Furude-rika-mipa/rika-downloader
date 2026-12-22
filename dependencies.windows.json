@@ -21,11 +21,11 @@
   },
   "ytDlp": {
     "channel": "nightly",
-    "version": "2026.08.04.234419",
-    "sha256": "e78500d301b5de3a9280a418f6dd45604c4d85b718b0a2447c1b0aa9699e2689",
+    "version": "2026.12.18.232715",
+    "sha256": "a43298ed80e0b3217a8a67a8e2d71a9672075d6c23b48435f8a62a14d1253134",
     "urls": [
-      "https://github.com/yt-dlp/yt-dlp-nightly-builds/releases/download/2026.08.04.234419/yt-dlp.exe",
-      "https://ghfast.top/https://github.com/yt-dlp/yt-dlp-nightly-builds/releases/download/2026.08.04.234419/yt-dlp.exe"
+      "https://github.com/yt-dlp/yt-dlp-nightly-builds/releases/download/2026.12.18.232715/yt-dlp.exe",
+      "https://ghfast.top/https://github.com/yt-dlp/yt-dlp-nightly-builds/releases/download/2026.12.18.232715/yt-dlp.exe"
     ]
   }
 }

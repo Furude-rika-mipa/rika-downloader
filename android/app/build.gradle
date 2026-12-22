@@ -1,0 +1,25 @@
+plugins { id 'com.android.application' }
+
+android {
+    namespace 'com.videodownloader.mobile'
+    compileSdk 35
+    defaultConfig {
+        applicationId 'com.videodownloader.mobile'
+        minSdk 29
+        targetSdk 35
+        versionCode 7
+        versionName '0.7'
+        testInstrumentationRunner 'com.videodownloader.mobile.DownloadTestRunner'
+        ndk { abiFilters 'x86_64', 'arm64-v8a' }
+    }
+    compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+    packaging { jniLibs { useLegacyPackaging true } }
+    applicationVariants.all { variant ->
+        variant.outputs.all { outputFileName = '视频下载器.apk' }
+    }
+}
+dependencies {
+    implementation 'androidx.core:core:1.8.0'
+    implementation 'io.github.junkfood02.youtubedl-android:library:0.18.1'
+    implementation 'io.github.junkfood02.youtubedl-android:ffmpeg:0.18.1'
+}

@@ -101,6 +101,7 @@ namespace VideoDownloaderApp
             pickFolder.Click += async delegate { await PickFolderAsync(); };
             openFolder.Click += async delegate { await ActionAsync("/api/reveal", new { dir = 1 }); };
             extensionButton.Click += async delegate { await InstallExtensionAsync(); };
+            updateEngineButton.Click += async delegate { await UpdateYtDlpAsync(); };
             clearHistory.Click += async delegate { await ActionAsync("/api/clear-history", new { }); await RefreshJobsAsync(); };
             poll.Tick += async delegate { await RefreshJobsAsync(); };
             FormClosing += HandleFormClosing;
@@ -119,7 +120,7 @@ namespace VideoDownloaderApp
 
         private void SetReady(bool ready)
         {
-            download.Enabled = ready; quality.Enabled = ready; pickFolder.Enabled = ready; openFolder.Enabled = ready; clearHistory.Enabled = ready; extensionButton.Enabled = ready;
+            download.Enabled = ready; quality.Enabled = ready; pickFolder.Enabled = ready; openFolder.Enabled = ready; clearHistory.Enabled = ready; extensionButton.Enabled = ready; updateEngineButton.Enabled = ready;
         }
 
         private void Status(string text, bool error)
@@ -288,7 +289,7 @@ namespace VideoDownloaderApp
                     request.Headers.Add("Origin", baseUrl);
                     request.Content = new StringContent(json.Serialize(body), Encoding.UTF8, "application/json");
                 }
-                using (var timeout = new CancellationTokenSource(body == null ? 4000 : 60000))
+                using (var timeout = new CancellationTokenSource(body == null ? 4000 : route == "/api/update-ytdlp" ? 240000 : 60000))
                 using (var response = await http.SendAsync(request, timeout.Token))
                 {
                     var result = json.DeserializeObject(await response.Content.ReadAsStringAsync());
@@ -306,6 +307,36 @@ namespace VideoDownloaderApp
         {
             try { await ApiAsync(route, body); }
             catch (Exception error) { Status(error.Message, true); }
+        }
+
+        private async Task UpdateYtDlpAsync()
+        {
+            if (baseUrl == null) return;
+            updateEngineButton.Enabled = false;
+            updateEngineButton.Text = "正在检查…";
+            Status("正在检查 yt-dlp 最新版本…", false);
+            try
+            {
+                var result = (await ApiAsync("/api/update-ytdlp", new { })) as Dictionary<string, object>;
+                if (result == null) throw new Exception("更新响应无效。");
+                string msg = Str(result, "message");
+                if (lastConfig != null && !String.IsNullOrEmpty(Str(result, "version")))
+                {
+                    lastConfig["ytdlpVersion"] = Str(result, "version");
+                    lastConfig["ytdlp"] = true;
+                    UpdateDiagnostics();
+                }
+                Status(String.IsNullOrEmpty(msg) ? "yt-dlp 检查完成。" : msg, false);
+            }
+            catch (Exception error)
+            {
+                Status("更新 yt-dlp 失败：" + error.Message, true);
+            }
+            finally
+            {
+                updateEngineButton.Text = "更新 yt-dlp";
+                updateEngineButton.Enabled = baseUrl != null && !closing;
+            }
         }
 
         private async Task InstallExtensionAsync()
@@ -398,7 +429,29 @@ namespace VideoDownloaderApp
                     {
                         card = new JobCard(palette); cards.Add(id, card); jobsPanel.Controls.Add(card);
                         string jobId = id;
-                        card.ActionClicked += async delegate(string action) { await ActionAsync(action == "retry" ? "/api/retry" : "/api/reveal", new { id = jobId }); await RefreshJobsAsync(); };
+                        card.ActionClicked += async delegate(string action, string jobName)
+                        {
+                            if (action == "delete")
+                            {
+                                var answer = MessageBox.Show(this,
+                                    "删除此任务并同时删除本地文件？\r\n\r\n" + jobName + "\r\n\r\n此操作会永久删除对应的视频文件和临时分片，无法恢复。",
+                                    "确认删除", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
+                                if (answer != DialogResult.Yes) return;
+                                try
+                                {
+                                    var result = (await ApiAsync("/api/delete", new { id = jobId })) as Dictionary<string, object>;
+                                    int removed = result != null ? (int)Num(result, "deletedFiles") : 0;
+                                    Status(removed > 0 ? "已删除任务及本地文件（" + removed + " 项）。" : "已删除任务记录（未发现本地文件）。", false);
+                                }
+                                catch (Exception error) { Status(error.Message, true); }
+                            }
+                            else
+                            {
+                                string route = action == "pause" ? "/api/pause" : action == "resume" ? "/api/resume" : action == "retry" ? "/api/retry" : "/api/reveal";
+                                await ActionAsync(route, new { id = jobId });
+                            }
+                            await RefreshJobsAsync();
+                        };
                     }
                     card.UpdateJob(item); jobsPanel.Controls.SetChildIndex(card, position++);
                 }

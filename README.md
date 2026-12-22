@@ -13,6 +13,7 @@
 | 文件或目录 | 用途 |
 |---|---|
 | `梨花下载器.exe` | Windows 电脑版，日常双击启动 |
+| `android/` | Android 体验版源码（`v0.7`，Android 10+），构建见 [android/README.md](android/README.md) |
 
 Windows 压缩包可从 [GitHub Releases](https://github.com/Furude-rika-mipa/rika-downloader/releases) 下载：
 
@@ -120,7 +121,7 @@ Windows 版尚未使用代码签名证书，系统或安全软件可能提示未
 
 抖音匿名备用流程使用全新的临时浏览器目录，不读取现有 Chrome/Edge 资料，也不登录账号；只在内存中取得当前公开视频地址，任务结束后立即关闭浏览器并清理临时目录。
 
-运行组件使用仓库内固定的版本号和 SHA-256。备用镜像只负责传输文件，不能动态提供“可信校验值”；现有 `bin` 文件也会先校验再执行。
+运行组件使用仓库内固定的版本号和 SHA-256。备用镜像只负责传输文件，不能动态提供“可信校验值”；现有 `bin` 文件也会先校验再执行。需要跟进网站规则变化时，可展开桌面端左下角「运行状态」，查看当前 `yt-dlp` 版本并点击「更新 yt-dlp」——更新流程会核对官方 `SHA2-256SUMS` 与 GitHub `digest`，校验通过后才会替换。
 
 Windows 使用 `bin/yt-dlp.exe` 作为下载引擎，不会因电脑装有 Python 而改用文件夹里残留的旧版 `yt-dlp.pyz`。
 

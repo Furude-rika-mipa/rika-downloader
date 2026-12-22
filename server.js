@@ -18,7 +18,7 @@ const { StringDecoder } = require('string_decoder');
 const { verifiedRuntime } = require('./scripts/runtime');
 const yangshipin = require('./scripts/yangshipin');
 const { describeDownloadError, classifyAccessIssue } = require('./scripts/download-errors');
-const { ShutdownCoordinator } = require('./scripts/shutdown');
+const { ShutdownCoordinator, terminateTree } = require('./scripts/shutdown');
 const { findCookieBrowsers, findSavedCookieBrowsers, describeCookieReadIssue } = require('./scripts/browser-cookies');
 const { createExtensionBridge } = require('./scripts/extension-bridge');
 const { resolveRevealTarget } = require('./scripts/reveal-target');
@@ -28,6 +28,7 @@ const bilibiliDownload = require('./scripts/bilibili-download');
 const twitterDownload = require('./scripts/twitter-download');
 const { openAppWindow } = require('./scripts/app-window');
 const { normalizeQuality, qualityArgs, qualitySuffix, resolutionSuffix } = require('./scripts/video-quality');
+const { updateYtDlp } = require('./scripts/ytdlp-updater');
 
 const CONF_PATH = path.join(__dirname, 'config.json');
 const DEFAULT_DIR = path.join(os.homedir(), 'Downloads', '视频素材');
@@ -45,10 +46,110 @@ const BUILD_ID = crypto.createHash('sha256').update([
   'scripts/extension-bridge.js', 'scripts/protect-cookie-cache.ps1',
   'scripts/reveal-target.js',
   'scripts/download-history.js',
+  'scripts/ytdlp-updater.js',
 ].map(file => file + '\0' + fs.readFileSync(path.join(__dirname, file), 'utf8')).join('\0')).digest('hex').slice(0, 12);
 const API_TOKEN = crypto.randomBytes(32).toString('base64url');
 const MAX_JSON_BODY = 64 * 1024;
 const shutdownCoordinator = new ShutdownCoordinator();
+const jobControls = new Map();
+function getJobControl(id) {
+  let ctrl = jobControls.get(id);
+  if (!ctrl) { ctrl = { children: new Set(), partFiles: new Set(), retryTimer: null, action: '' }; jobControls.set(id, ctrl); }
+  return ctrl;
+}
+function trackJobChild(job, child, resolver = false) {
+  shutdownCoordinator.track(child, resolver);
+  if (!job || !job.id) return child;
+  const ctrl = getJobControl(job.id);
+  ctrl.children.add(child);
+  const remove = () => ctrl.children.delete(child);
+  child.once('exit', remove);
+  child.once('error', remove);
+  return child;
+}
+function isJobStopped(job) {
+  if (!job) return true;
+  const ctrl = jobControls.get(job.id);
+  return !!(shuttingDown || job.status === 'paused' || (ctrl && (ctrl.action === 'pause' || ctrl.action === 'delete')));
+}
+function scheduleJobRetry(job, fn, delayMs) {
+  const ctrl = getJobControl(job.id);
+  if (ctrl.retryTimer) clearTimeout(ctrl.retryTimer);
+  ctrl.retryTimer = setTimeout(() => {
+    ctrl.retryTimer = null;
+    if (!isJobStopped(job)) fn();
+  }, delayMs);
+}
+async function stopJobProcesses(job, action) {
+  const ctrl = getJobControl(job.id);
+  ctrl.action = action;
+  if (ctrl.retryTimer) { clearTimeout(ctrl.retryTimer); ctrl.retryTimer = null; }
+  const children = [...ctrl.children];
+  for (const child of children) {
+    if (child.connected) { try { child.send('cancel', () => {}); } catch {} }
+  }
+  if (children.length) {
+    await Promise.all(children.map(child => terminateTree(child)));
+  }
+}
+function isPathInsideDir(baseDir, candidate) {
+  if (!baseDir || !candidate) return false;
+  try {
+    const base = fs.existsSync(baseDir) ? fs.realpathSync(baseDir) : path.resolve(baseDir);
+    const target = fs.existsSync(candidate) ? fs.realpathSync(candidate) : path.resolve(candidate);
+    const rel = path.relative(base, target);
+    return rel !== '' && !path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep);
+  } catch { return false; }
+}
+async function removeWithRetry(target, isDir = false) {
+  let lastError = null;
+  for (let i = 0; i < 6; i++) {
+    if (!fs.existsSync(target)) return true;
+    try {
+      if (isDir) fs.rmSync(target, { recursive: true, force: true });
+      else fs.unlinkSync(target);
+      return true;
+    } catch (error) {
+      lastError = error;
+      if (i < 5) await new Promise(r => setTimeout(r, 150));
+    }
+  }
+  throw lastError || new Error('无法删除本地文件');
+}
+async function deleteJobLocalFiles(job) {
+  let removed = 0;
+  const targets = new Set();
+  if (job.file) targets.add(job.file);
+  const ctrl = jobControls.get(job.id);
+  if (ctrl) for (const pf of ctrl.partFiles) targets.add(pf);
+  for (const file of targets) {
+    if (!fs.existsSync(file)) continue;
+    if (!isPathInsideDir(job.dir, file)) continue;
+    await removeWithRetry(file, false);
+    removed++;
+  }
+  const tempRoot = path.join(job.dir, '.视频下载器临时');
+  const jobTemp = path.join(tempRoot, job.id);
+  if (fs.existsSync(jobTemp) && isPathInsideDir(job.dir, jobTemp)) {
+    await removeWithRetry(jobTemp, true);
+    removed++;
+  }
+  if (fs.existsSync(tempRoot) && isPathInsideDir(job.dir, tempRoot)) {
+    try {
+      for (const entry of fs.readdirSync(tempRoot)) {
+        if (entry.includes(`-${job.id}.`) || entry.includes(`-${job.id}-`)) {
+          const full = path.join(tempRoot, entry);
+          if (isPathInsideDir(tempRoot, full)) {
+            await removeWithRetry(full, false);
+            removed++;
+          }
+        }
+      }
+      if (fs.readdirSync(tempRoot).length === 0) fs.rmdirSync(tempRoot);
+    } catch {}
+  }
+  return removed;
+}
 let shuttingDown = false;
 let extensionBridge;
 function getExtensionBridge() { return extensionBridge ||= createExtensionBridge({ root: __dirname }); }
@@ -86,7 +187,7 @@ function inspectMedia(file) {
 }
 
 async function finishVideoJob(job) {
-  if (shuttingDown) throw new Error('下载服务正在关闭');
+  if (isJobStopped(job)) return;
   if (job.dir && job.file && fs.existsSync(job.file)) {
     const relative = path.relative(fs.realpathSync(job.dir), fs.realpathSync(job.file));
     if (path.isAbsolute(relative) || relative === '..' || relative.startsWith('..' + path.sep)) throw new Error('最终文件不在指定保存目录内');
@@ -100,8 +201,8 @@ async function finishVideoJob(job) {
     const temp = job.file + '.' + crypto.randomBytes(6).toString('hex') + '.remux.mp4';
     try {
       await new Promise((resolve, reject) => {
-        if (shuttingDown) return reject(new Error('下载服务正在关闭'));
-        const child = shutdownCoordinator.track(spawn(FFMPEG, ['-hide_banner', '-loglevel', 'error', '-n', '-i', job.file,
+        if (isJobStopped(job)) return reject(new Error('任务已停止'));
+        const child = trackJobChild(job, spawn(FFMPEG, ['-hide_banner', '-loglevel', 'error', '-n', '-i', job.file,
           '-map', '0:v:0', '-map', '0:a:0', '-c', 'copy', '-movflags', '+faststart', '-f', 'mp4', temp],
         { windowsHide: true, stdio: 'ignore', timeout: 180000 }));
         child.on('error', reject);
@@ -139,6 +240,7 @@ else if (IS_WIN) { const executable = verifiedRuntime(__dirname, 'yt-dlp.exe', D
 else if (fs.existsSync(ONEFILE)) YTDLP_CMD = [ONEFILE];
 
 let ACTIVE_PROXY = process.env.HTTPS_PROXY || process.env.HTTP_PROXY || '';
+let updatingYtDlp = false;
 const PROXY_CANDIDATES = [
   { port: 7897, scheme: 'http' }, // Clash Verge 常用 mixed-port
   { port: 7890, scheme: 'http' },
@@ -517,19 +619,23 @@ async function runDouyinJob(job) {
 
     fs.mkdirSync(tempDir, { recursive: true });
     partFile = path.join(tempDir, `${info.id}-${job.id}.mp4.part`);
+    getJobControl(job.id).partFiles.add(partFile);
     for (let attempt = 1; attempt <= 2; attempt++) {
+      if (isJobStopped(job)) return;
       job.attempt = attempt;
       job.phase = attempt === 1 ? '下载抖音视频（游客模式）' : '抖音下载自动重试';
       try {
         await saveDouyinVideo(job, info.url, partFile, info);
         break;
       } catch (error) {
+        if (isJobStopped(job)) return;
         try { fs.unlinkSync(partFile); } catch {}
         if (attempt === 2) throw error;
         job.pct = 0; job.speed = ''; job.eta = '';
         await new Promise(resolve => setTimeout(resolve, 800));
       }
     }
+    if (isJobStopped(job)) return;
     fs.renameSync(partFile, job.file);
     partFile = '';
     job.phase = '校验音视频';
@@ -538,6 +644,7 @@ async function runDouyinJob(job) {
     job.width = streams.width; job.height = streams.height;
     job.status = 'done'; job.phase = '完成'; job.pct = 100; job.speed = ''; job.eta = '';
   } catch (error) {
+    if (isJobStopped(job)) return;
     if (partFile) { try { fs.unlinkSync(partFile); } catch {} }
     if (trySessionAfterPublicFailure(job, error.message)) return;
     job.status = 'error';
@@ -572,9 +679,11 @@ async function runYangshipinJob(job) {
         }
         fs.mkdirSync(tempDir, { recursive: true });
         partFile = path.join(tempDir, `yangshipin-${info.id}-${job.id}-${attempt}.mp4.part`);
+        getJobControl(job.id).partFiles.add(partFile);
         job.phase = `下载央视频 ${info.height}p 视频`;
         let sampleBytes = 0, sampleTime = Date.now();
         await yangshipin.download(info, partFile, (received, total) => {
+          if (isJobStopped(job)) throw new Error('任务已停止');
           const now = Date.now();
           job.pct = Math.min(99.5, received * 100 / total);
           if (now - sampleTime >= 500) {
@@ -692,7 +801,7 @@ function newJob(url, dir, selectedQuality = conf.quality) {
 }
 
 function trySessionAfterPublicFailure(job, error, force = false) {
-  if (shuttingDown || job.sessionTried || !YTDLP_CMD || (!force && !classifyAccessIssue(error))) return false;
+  if (isJobStopped(job) || job.sessionTried || !YTDLP_CMD || (!force && !classifyAccessIssue(error))) return false;
   // The original Xiaohongshu path can read a browser after the public request fails.
   // Other sites only use a previously saved session, without opening a website.
   const browsers = isXiaohongshuUrl(job.url) ? findCookieBrowsers(job.url) : findSavedCookieBrowsers(job.url);
@@ -725,7 +834,7 @@ function runYtdlpJob(job, options = {}) {
   const cookieBrowsers = options.cookieBrowsers || [];
   const tempDir = path.join(dir, '.视频下载器临时', job.id);
   const sizeSuffix = !options.fromBrowser && usesSavedSessionForBestQuality(url) ? resolutionSuffix(job.quality) : '';
-  const args = ['--no-config', '--encoding', 'utf-8', '--newline', '--progress', '--no-playlist', '--no-overwrites', '--abort-on-unavailable-fragments', '-P', dir, '-P', `temp:${tempDir}`, '-o', `%(title).80s [%(id)s]${qualitySuffix(job.quality)}${sizeSuffix}.%(ext)s`,
+  const args = ['--no-config', '--encoding', 'utf-8', '--newline', '--progress', '--no-playlist', '--no-overwrites', '--continue', '--abort-on-unavailable-fragments', '-P', dir, '-P', `temp:${tempDir}`, '-o', `%(title).80s [%(id)s]${qualitySuffix(job.quality)}${sizeSuffix}.%(ext)s`,
     '--print', 'after_move:__FINAL_FILE__%(filepath)s',
     '--socket-timeout', '20',                       // 20秒握手/读取超时:网络抖一下就快速失败重来,不再卡 0.0% 干等
     '--retries', '10', '--fragment-retries', '10',  // 偶发失败自动重试10次:治 B站 TLS 握手偶发超时导致的硬失败
@@ -745,7 +854,7 @@ function runYtdlpJob(job, options = {}) {
   }
 
   const startAttempt = (attempt, cookieIndex = -1, refreshCookie = false) => {
-    if (shuttingDown) return;
+    if (isJobStopped(job)) return;
     const cookieBrowser = cookieIndex >= 0 ? cookieBrowsers[cookieIndex] : '';
     job.attempt = attempt;
     job.status = 'running';
@@ -783,7 +892,7 @@ function runYtdlpJob(job, options = {}) {
       runArgs.push('--no-plugin-dirs', '--plugin-dirs', path.join(__dirname, 'scripts', 'yt-dlp-plugins'));
     }
     runArgs.push('--', downloadUrl);   // 原链接和识别后的地址都通过独立参数传递。
-    const child = shutdownCoordinator.track(spawn(YTDLP_CMD[0], YTDLP_CMD.slice(1).concat(runArgs), { env: childEnv, windowsHide: true }));
+    const child = trackJobChild(job, spawn(YTDLP_CMD[0], YTDLP_CMD.slice(1).concat(runArgs), { env: childEnv, windowsHide: true }));
     const buffers = { stdout: '', stderr: '' };
     let errTail = '';
     const cookieMarkers = new Set();
@@ -818,9 +927,9 @@ function runYtdlpJob(job, options = {}) {
     child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8');
     child.stdout.on('data', d => eat('stdout', d));
     child.stderr.on('data', (d) => { const s = d.toString('utf8'); errTail = (errTail + s).slice(-2400); eat('stderr', d); });
-    child.on('error', (e) => { job.status = 'error'; job.err = 'yt-dlp 启动失败: ' + e.message; });
+    child.on('error', (e) => { if (isJobStopped(job)) return; job.status = 'error'; job.err = 'yt-dlp 启动失败: ' + e.message; });
     child.on('close', async (code) => {
-      if (job.status === 'error') return;
+      if (isJobStopped(job) || job.status === 'error') return;
       if (buffers.stdout) onLine(buffers.stdout);
       if (buffers.stderr) onLine(buffers.stderr);
       // A failed transfer may leave playable but incomplete tracks. Never turn a nonzero exit into success.
@@ -862,11 +971,11 @@ function runYtdlpJob(job, options = {}) {
         // A blocked YouTube network address is not evidence that the saved session expired.
         if (cacheHit && accessFailure && !refreshCookie && !youtubeIpChallenge) {
           job.phase = '浏览器会话可能已过期，正在重新读取';
-          return setTimeout(() => startAttempt(1, cookieIndex, true), 300);
+          return scheduleJobRetry(job, () => startAttempt(1, cookieIndex, true), 300);
         }
         if (accessFailure && cookieIndex + 1 < cookieBrowsers.length && !youtubeIpChallenge) {
           job.phase = '尝试另一个本机浏览器';
-          return setTimeout(() => startAttempt(1, cookieIndex + 1), 300);
+          return scheduleJobRetry(job, () => startAttempt(1, cookieIndex + 1), 300);
         }
         if (!options.afterPublicFailure) {
           job.note = '浏览器会话未能完成下载，已改用公开方式';
@@ -882,11 +991,12 @@ function runYtdlpJob(job, options = {}) {
       }
       if (isTwitter && attempt < 2 && twitterDownload.shouldRetry(errTail)) {
         job.phase = '准备切换 X / Twitter 公开备用通道'; job.err = ''; job.pct = 0; job.merging = false;
-        return setTimeout(() => startAttempt(attempt + 1), 600);
+        return scheduleJobRetry(job, () => startAttempt(attempt + 1), 600);
       }
       if (!options.fromBrowser && browserDiscovery.eligible(url, errTail)) {
         job.pct = 0; job.speed = ''; job.eta = ''; job.merging = false;
-        discoverPageVideo(job).then(info => runYtdlpJob(job, info)).catch(error => {
+        discoverPageVideo(job).then(info => { if (!isJobStopped(job)) runYtdlpJob(job, info); }).catch(error => {
+          if (isJobStopped(job)) return;
           job.status = 'error'; job.phase = '失败'; job.err = error.message;
           job.accessIssue = classifyAccessIssue(error.message) || classifyAccessIssue(errTail);
           if (job.cookieIssues?.length) job.err += '（浏览器会话：' + job.cookieIssues.join('；') + '。）';
@@ -896,11 +1006,11 @@ function runYtdlpJob(job, options = {}) {
       if (isBili && attempt < 2 && bilibiliDownload.isConnectionFailure(errTail)) {
         job.phase = ACTIVE_PROXY ? '准备切换直连重试' : '重新获取B站下载地址';
         job.err = ''; job.pct = 0; job.merging = false;
-        return setTimeout(() => startAttempt(attempt + 1, cookieIndex), 600);
+        return scheduleJobRetry(job, () => startAttempt(attempt + 1, cookieIndex), 600);
       }
       if (attempt < 2 && (/No such file|timed out|timeout|handshake|TLS|SSL|EOF|ConnectionReset|10054|reset by peer|远程主机|temporar|HTTP Error (?:4(?:12|29)|5)/i.test(errTail) || youtubeIpChallenge)) {
         job.phase = '自动重试'; job.err = '第一次下载异常，正在自动重试'; job.pct = 0; job.merging = false;
-        return setTimeout(() => startAttempt(attempt + 1, cookieIndex), youtubeIpChallenge ? 1800 : 600);
+        return scheduleJobRetry(job, () => startAttempt(attempt + 1, cookieIndex), youtubeIpChallenge ? 1800 : 600);
       }
       if (!options.fromBrowser && trySessionAfterPublicFailure(job, errTail, isXhs && xhsNeedsLogin)) return;
       job.status = 'error';
@@ -1100,6 +1210,7 @@ const server = http.createServer(async (req, res) => {
     dir: conf.dir,
     quality: conf.quality,
     ytdlp: !!YTDLP_CMD,
+    ytdlpVersion: (DEPENDENCIES.ytDlp && DEPENDENCIES.ytDlp.version) || '',
     ffmpeg: !!FFMPEG,
     jsRuntime: !!JS_NODE,
     proxy: PROXY_ON,
@@ -1164,11 +1275,100 @@ const server = http.createServer(async (req, res) => {
     conf = updated;
     return json(res, { dir: conf.dir });
   }
+  if (req.url === '/api/pause') {
+    const job = typeof b.id === 'string' ? jobs.get(b.id) : null;
+    if (!job || job.status !== 'running') return json(res, { err: '没有找到可暂停的下载任务' }, 400);
+    job.status = 'paused';
+    job.phase = '已暂停';
+    job.speed = '';
+    job.eta = '';
+    job.merging = false;
+    job.err = '';
+    try { await stopJobProcesses(job, 'pause'); }
+    catch (error) { return json(res, { err: error.message || '暂停任务失败' }, 500); }
+    saveHistoryNow();
+    return json(res, { ok: true });
+  }
+  if (req.url === '/api/resume') {
+    const job = typeof b.id === 'string' ? jobs.get(b.id) : null;
+    if (!job || job.status !== 'paused') return json(res, { err: '没有找到可继续的已暂停任务' }, 400);
+    if ([...jobs.values()].filter(j => j.status === 'running').length >= 3) {
+      return json(res, { err: '最多同时下载三个视频，请等待一个任务结束后重试' }, 429);
+    }
+    if (!yangshipin.isYangshipinUrl(job.url) && !YTDLP_CMD) {
+      return json(res, { err: '未找到可用的 yt-dlp 引擎' }, 400);
+    }
+    const ctrl = getJobControl(job.id);
+    ctrl.action = '';
+    job.status = 'running';
+    job.phase = '正在恢复下载';
+    job.err = '';
+    job.speed = '';
+    job.eta = '';
+    job.merging = false;
+    job.sessionTried = false;
+    saveHistoryNow();
+    if (usesSavedSessionForBestQuality(job.url) && (job.quality === 'best' || job.quality === '2160p') && YTDLP_CMD) {
+      const saved = findSavedCookieBrowsers(job.url);
+      if (saved.length) {
+        job.sessionTried = true;
+        runYtdlpJob(job, { cookieBrowsers: saved });
+        return json(res, { ok: true, id: job.id });
+      }
+    }
+    runPublicJob(job);
+    return json(res, { ok: true, id: job.id });
+  }
+  if (req.url === '/api/delete') {
+    const job = typeof b.id === 'string' ? jobs.get(b.id) : null;
+    if (!job) return json(res, { err: '没有找到要删除的任务' }, 404);
+    try {
+      await stopJobProcesses(job, 'delete');
+      const deletedFiles = await deleteJobLocalFiles(job);
+      jobs.delete(job.id);
+      jobControls.delete(job.id);
+      saveHistoryNow();
+      return json(res, { ok: true, deletedFiles });
+    } catch (error) {
+      return json(res, { err: `删除本地文件失败（${error.message || '文件可能正被占用'}），请先关闭播放器后重试` }, 500);
+    }
+  }
   if (req.url === '/api/retry') {
     const previous = typeof b.id === 'string' ? jobs.get(b.id) : null;
     if (!previous || previous.status !== 'error') return json(res, { err: '没有找到可重试的失败任务' }, 400);
     for (const j of jobs.values()) if (j.url === previous.url && j.quality === previous.quality && j.status === 'running') return json(res, { id: j.id, note: '已在下载中' });
     return json(res, { id: newJob(previous.url, previous.dir, previous.quality).id });
+  }
+  if (req.url === '/api/update-ytdlp') {
+    if (!IS_WIN) return json(res, { err: '仅 Windows 版本支持一键更新 yt-dlp.exe' }, 400);
+    if (updatingYtDlp) return json(res, { err: '正在更新 yt-dlp，请稍候…' }, 409);
+    const active = [...jobs.values()].filter(job => job.status === 'running');
+    if (active.length) return json(res, { err: '请先等待当前下载任务结束后再更新 yt-dlp' }, 409);
+    updatingYtDlp = true;
+    try {
+      const result = await updateYtDlp({
+        root: __dirname,
+        manifestPath: path.join(__dirname, 'dependencies.windows.json'),
+        currentVersion: (DEPENDENCIES.ytDlp && DEPENDENCIES.ytDlp.version) || '',
+        currentSha256: (DEPENDENCIES.ytDlp && DEPENDENCIES.ytDlp.sha256) || '',
+        proxyUrl: ACTIVE_PROXY,
+      });
+      if (result.updated) {
+        DEPENDENCIES.ytDlp = result.entry;
+        YTDLP_CMD = [result.executable];
+      }
+      return json(res, {
+        ok: true,
+        updated: result.updated,
+        version: result.version,
+        previousVersion: result.previousVersion,
+        message: result.message,
+      });
+    } catch (error) {
+      return json(res, { err: error.message || '更新 yt-dlp 失败，请检查网络或代理设置' }, 502);
+    } finally {
+      updatingYtDlp = false;
+    }
   }
   if (req.url === '/api/clear-history') {
     const removed = [];

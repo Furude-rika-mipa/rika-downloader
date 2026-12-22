@@ -21,7 +21,7 @@ namespace VideoDownloaderApp
         private readonly Label formError = new Label(), privacy = new Label(), diagnosticText = new Label();
         private readonly Label placeholder = new Label();
         private readonly ToolTip tooltips = new ToolTip();
-        private readonly DeskButton extensionButton = new DeskButton(), projectButton = new DeskButton();
+        private readonly DeskButton extensionButton = new DeskButton(), projectButton = new DeskButton(), updateEngineButton = new DeskButton();
         private Dictionary<string, object> lastConfig;
         private bool viewReady, arrangingView, manualTheme, diagnosticsOpen, statusError;
 
@@ -87,7 +87,10 @@ namespace VideoDownloaderApp
             privacy.Font = new Font(Font.FontFamily, 8.3F);
             diagnosticsButton.Text = "▸ 运行状态"; diagnosticsButton.Quiet = true; diagnosticsButton.Font = new Font(Font.FontFamily, 8.3F);
             diagnosticsButton.Click += delegate { diagnosticsOpen = !diagnosticsOpen; diagnostics.Visible = diagnosticsOpen; diagnosticsButton.Text = diagnosticsOpen ? "▾ 运行状态" : "▸ 运行状态"; ReflowDesktop(); };
-            diagnosticText.Font = new Font(Font.FontFamily, 8.5F); diagnostics.Controls.Add(diagnosticText); diagnostics.Visible = false;
+            diagnosticText.Font = new Font(Font.FontFamily, 8.5F);
+            updateEngineButton.Text = "更新 yt-dlp"; updateEngineButton.Font = new Font(Font.FontFamily, 8.3F);
+            tooltips.SetToolTip(updateEngineButton, "检查官方 yt-dlp nightly 最新版并经过 SHA-256 双重校验后更新。");
+            diagnostics.Controls.AddRange(new Control[] { diagnosticText, updateEngineButton }); diagnostics.Visible = false;
             reconnect.Text = "重新连接"; reconnect.Font = new Font(Font.FontFamily, 8.3F); reconnect.Visible = false;
             extensionButton.Text = "安装扩展"; extensionButton.Font = new Font(Font.FontFamily, 8.3F);
             tooltips.SetToolTip(extensionButton, "安装 Chrome / Edge 扩展以同步网站登录状态。");
@@ -124,7 +127,7 @@ namespace VideoDownloaderApp
             foreach (var panel in new[] { viewport, content, heading, logHeading, jobsPanel, footer }) panel.BackColor = theme.Paper;
             bezel.Palette = theme; bezel.Invalidate();
             foreach (var panel in new[] { intake, inputWrap, diagnostics }) { panel.Palette = theme; panel.BackColor = panel.Field ? theme.Field : theme.Panel; panel.Invalidate(true); }
-            foreach (var button in new[] { download, pickFolder, openFolder, clearHistory, reconnect, themeButton, diagnosticsButton, projectButton, extensionButton }) { button.Palette = theme; button.Invalidate(); }
+            foreach (var button in new[] { download, pickFolder, openFolder, clearHistory, reconnect, themeButton, diagnosticsButton, projectButton, extensionButton, updateEngineButton }) { button.Palette = theme; button.Invalidate(); }
             foreach (var label in new[] { wordmark, connection, qualityLabel, destinationLabel, hint, logTitle, count, privacy, formError, diagnosticText }) label.BackColor = Color.Transparent;
             wordmark.ForeColor = theme.Ink; logTitle.ForeColor = theme.Secondary; qualityLabel.ForeColor = theme.Muted; destinationLabel.ForeColor = theme.Muted;
             hint.ForeColor = theme.Muted; count.ForeColor = theme.Muted; privacy.ForeColor = theme.Muted; formError.ForeColor = theme.Bad;
@@ -159,7 +162,8 @@ namespace VideoDownloaderApp
         {
             if (lastConfig == null) { diagnosticText.Text = "正在连接下载服务…"; return; }
             Func<string, string> ready = key => Str(lastConfig, key).ToLowerInvariant() == "true" ? "就绪" : "未就绪";
-            diagnosticText.Text = "下载引擎       yt-dlp " + ready("ytdlp") + "\r\n高清合并       ffmpeg " + ready("ffmpeg") +
+            string ytdlpVersion = Str(lastConfig, "ytdlpVersion");
+            diagnosticText.Text = "下载引擎       yt-dlp " + ready("ytdlp") + (String.IsNullOrEmpty(ytdlpVersion) ? "" : "（" + ytdlpVersion + "）") + "\r\n高清合并       ffmpeg " + ready("ffmpeg") +
                 "\r\nYouTube 运行时  " + ready("jsRuntime") + "\r\n代理           " + (Str(lastConfig, "proxy").ToLowerInvariant() == "true" ? "已启用" : "未启用") +
                 "\r\n\r\n优先尝试公开下载；需要登录时可使用本机已保存的浏览器会话。";
         }
@@ -221,7 +225,8 @@ namespace VideoDownloaderApp
                 projectButton.SetBounds(width - DeskDraw.S(210), DeskDraw.S(24), DeskDraw.S(105), DeskDraw.S(26));
                 extensionButton.SetBounds(width - DeskDraw.S(100), DeskDraw.S(24), DeskDraw.S(100), DeskDraw.S(26));
                 diagnostics.SetBounds(0, DeskDraw.S(59), width, DeskDraw.S(158));
-                diagnosticText.SetBounds(DeskDraw.S(12), DeskDraw.S(10), width - DeskDraw.S(24), DeskDraw.S(139));
+                diagnosticText.SetBounds(DeskDraw.S(12), DeskDraw.S(10), width - DeskDraw.S(136), DeskDraw.S(139));
+                updateEngineButton.SetBounds(width - DeskDraw.S(112), DeskDraw.S(12), DeskDraw.S(98), DeskDraw.S(28));
                 int height = footer.Bottom;
                 if (content.Height != height) content.Height = height;
                 viewport.AutoScrollMinSize = new Size(0, height + DeskDraw.S(64));

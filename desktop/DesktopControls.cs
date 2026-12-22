@@ -286,10 +286,11 @@ namespace VideoDownloaderApp
         private readonly Panel errorBox = new Panel();
         private readonly TickMeter meter = new TickMeter();
         private readonly DeskButton action = new DeskButton();
-        private string currentAction, status = "running";
+        private readonly DeskButton deleteAction = new DeskButton();
+        private string currentAction, currentName = "", status = "running";
         private DeskPalette palette;
         private bool arranging;
-        internal event Action<string> ActionClicked;
+        internal event Action<string, string> ActionClicked;
         internal JobCard(DeskPalette theme)
         {
             DoubleBuffered = true; ResizeRedraw = true; Width = DeskDraw.S(700); Margin = Padding.Empty;
@@ -298,11 +299,14 @@ namespace VideoDownloaderApp
             state.Font = new Font("Microsoft YaHei UI", 9F); state.AutoEllipsis = true;
             numbers.Font = new Font("Consolas", 9F); numbers.TextAlign = ContentAlignment.MiddleRight;
             action.Font = new Font("Microsoft YaHei UI", 8.5F); action.Height = DeskDraw.S(26); action.Width = DeskDraw.S(84);
+            deleteAction.Font = new Font("Microsoft YaHei UI", 8.5F); deleteAction.Height = DeskDraw.S(26); deleteAction.Width = DeskDraw.S(58);
+            deleteAction.Text = "删除";
             error.Font = new Font("Microsoft YaHei UI", 8.5F); error.AutoEllipsis = true;
             errorBox.Controls.Add(error);
             errorBox.Paint += delegate(object sender, PaintEventArgs e) { using (var brush = new SolidBrush(palette.Bad)) e.Graphics.FillRectangle(brush, 0, 0, DeskDraw.S(2), errorBox.Height); };
-            Controls.AddRange(new Control[] { title, detail, meter, state, numbers, action, errorBox });
-            action.Click += delegate { if (ActionClicked != null) ActionClicked(currentAction); };
+            Controls.AddRange(new Control[] { title, detail, meter, state, numbers, action, deleteAction, errorBox });
+            action.Click += delegate { if (ActionClicked != null && !String.IsNullOrEmpty(currentAction)) ActionClicked(currentAction, currentName); };
+            deleteAction.Click += delegate { if (ActionClicked != null) ActionClicked("delete", currentName); };
             SetPalette(theme);
         }
         internal void SetPalette(DeskPalette theme)
@@ -310,14 +314,16 @@ namespace VideoDownloaderApp
             palette = theme; BackColor = theme.Paper; title.ForeColor = theme.Ink; detail.ForeColor = theme.Muted;
             numbers.ForeColor = theme.Secondary; meter.Palette = theme; meter.BackColor = theme.Paper;
             action.Palette = theme; action.BackColor = theme.Paper;
+            deleteAction.Palette = theme; deleteAction.BackColor = theme.Paper;
             errorBox.BackColor = DeskPalette.Blend(theme.Paper, theme.Bad, theme.Dark ? .08F : .055F);
             error.BackColor = errorBox.BackColor; error.ForeColor = theme.Bad;
-            state.ForeColor = status == "done" ? theme.Good : status == "error" ? theme.Bad : theme.Secondary;
+            state.ForeColor = status == "done" ? theme.Good : status == "error" ? theme.Bad : status == "paused" ? theme.Muted : theme.Secondary;
             Invalidate(true);
         }
         internal void UpdateJob(Dictionary<string, object> job)
         {
-            title.Text = MainForm.Str(job, "name");
+            currentName = MainForm.Str(job, "name");
+            title.Text = currentName;
             string quality = MainForm.Str(job, "quality");
             string spec = quality == "2160p" ? "4K 优先" : quality == "1080p" ? "1080p 优先" : quality == "720p" ? "720p 优先" : "自动最佳";
             object source; if (job.TryGetValue("sourceQuality", out source) && source is bool && (bool)source) spec = "原站画质";
@@ -325,17 +331,23 @@ namespace VideoDownloaderApp
             detail.Text = spec;
             status = MainForm.Str(job, "status");
             double progress = MainForm.Num(job, "pct");
-            meter.Progress = progress; meter.Visible = status == "running"; meter.Waiting = status == "running" && progress <= 0; meter.Invalidate();
+            bool showMeter = status == "running" || status == "paused";
+            meter.Progress = progress; meter.Visible = showMeter; meter.Waiting = status == "running" && progress <= 0; meter.Invalidate();
             string note = MainForm.Str(job, "note");
-            state.Text = status == "done" ? "已保存" + (note.Length == 0 ? "" : "　" + note) : status == "error" ? "下载失败" : MainForm.Str(job, "phase");
-            state.ForeColor = status == "done" ? palette.Good : status == "error" ? palette.Bad : palette.Secondary;
+            state.Text = status == "done" ? "已保存" + (note.Length == 0 ? "" : "　" + note)
+                : status == "error" ? "下载失败"
+                : status == "paused" ? "已暂停" + (progress > 0 ? "（" + progress.ToString("0.0", CultureInfo.InvariantCulture) + "%）" : "")
+                : MainForm.Str(job, "phase");
+            state.ForeColor = status == "done" ? palette.Good : status == "error" ? palette.Bad : status == "paused" ? palette.Muted : palette.Secondary;
             string eta = MainForm.Str(job, "eta");
             string speed = MainForm.Str(job, "speed");
             if (String.Equals(speed, "Unknown", StringComparison.OrdinalIgnoreCase) || speed == "NA") speed = "";
             numbers.Text = progress.ToString("0.0", CultureInfo.InvariantCulture) + "%" + (speed.Length == 0 ? "" : "  " + speed) + (eta.Length == 0 || eta == "Unknown" ? "" : "  " + eta);
             numbers.Visible = status == "running" && progress > 0;
-            currentAction = status == "error" ? "retry" : "reveal";
-            action.Visible = status == "done" || status == "error"; action.Text = status == "error" ? "再试一次" : "打开位置";
+            currentAction = status == "running" ? "pause" : status == "paused" ? "resume" : status == "error" ? "retry" : "reveal";
+            action.Visible = true;
+            action.Text = status == "running" ? "暂停" : status == "paused" ? "继续" : status == "error" ? "再试一次" : "打开位置";
+            deleteAction.Visible = true;
             error.Text = MainForm.Str(job, "err"); errorBox.Visible = status == "error" && error.Text.Length > 0;
             Arrange();
         }
@@ -350,11 +362,16 @@ namespace VideoDownloaderApp
                 title.SetBounds(pad, DeskDraw.S(13), Math.Max(20, width - specWidth - DeskDraw.S(14)), DeskDraw.S(23));
                 detail.SetBounds(Width - pad - specWidth, DeskDraw.S(13), specWidth, DeskDraw.S(23));
                 meter.SetBounds(pad, DeskDraw.S(45), width, DeskDraw.S(13));
-                int bottom = status == "running" ? DeskDraw.S(67) : DeskDraw.S(40);
-                int rightWidth = action.Visible ? DeskDraw.S(88) : numbers.Visible ? Math.Min(DeskDraw.S(310), TextRenderer.MeasureText(numbers.Text, numbers.Font).Width + DeskDraw.S(4)) : 0;
-                state.SetBounds(pad, bottom, Math.Max(20, width - rightWidth - DeskDraw.S(12)), DeskDraw.S(26));
-                numbers.SetBounds(Width - pad - rightWidth, bottom, rightWidth, DeskDraw.S(26));
-                action.SetBounds(Width - pad - DeskDraw.S(84), bottom, DeskDraw.S(84), DeskDraw.S(26));
+                bool showMeter = status == "running" || status == "paused";
+                int bottom = showMeter ? DeskDraw.S(67) : DeskDraw.S(40);
+                int delW = DeskDraw.S(58), gap = DeskDraw.S(6), actW = DeskDraw.S(84);
+                int buttonsWidth = delW + gap + actW;
+                int numbersWidth = numbers.Visible ? Math.Min(DeskDraw.S(220), TextRenderer.MeasureText(numbers.Text, numbers.Font).Width + DeskDraw.S(4)) : 0;
+                int rightTotal = buttonsWidth + (numbersWidth > 0 ? numbersWidth + DeskDraw.S(10) : 0);
+                state.SetBounds(pad, bottom, Math.Max(20, width - rightTotal - DeskDraw.S(10)), DeskDraw.S(26));
+                deleteAction.SetBounds(Width - pad - delW, bottom, delW, DeskDraw.S(26));
+                action.SetBounds(deleteAction.Left - gap - actW, bottom, actW, DeskDraw.S(26));
+                numbers.SetBounds(action.Left - DeskDraw.S(10) - numbersWidth, bottom, numbersWidth, DeskDraw.S(26));
                 int height = bottom + DeskDraw.S(39);
                 if (errorBox.Visible)
                 {
